@@ -74,7 +74,7 @@ uvicorn nightwatch.app:app --port 8000 --workers 1
 
 | Env var | Default | Meaning |
 |---|---|---|
-| `GROQ_API_KEY` | — | Groq keys, comma-separated (each key is an independent rate-limit budget) |
+| `GROQ_API_KEY` (+ `GROQ_API_KEY1`, `GROQ_API_KEY2`, ...) | — | Groq keys, comma-separated or one per numbered variable (each key is an independent rate-limit budget) |
 | `OPENROUTER_API_KEY` / `GEMINI_API_KEY` / `CEREBRAS_API_KEY` | — | Optional further providers, comma-separated keys |
 | `NW_MODELS` | *(auto)* | Override the model ranking, e.g. `groq:openai/gpt-oss-120b,openrouter:anthropic/claude-sonnet-5.5` |
 | `NW_FALLBACK_MODELS` | `anthropic/claude-haiku-5.5,groq:openai/gpt-oss-20b` | Used when every primary slot is cooling down |

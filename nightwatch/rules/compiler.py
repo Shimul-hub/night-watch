@@ -19,6 +19,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -246,15 +247,27 @@ def _extract_json(text: str) -> Any:
     return json.loads(text[start:end + 1])
 
 
+def env_keys(name: str) -> list[str]:
+    """Keys from NAME (comma-separated) plus NAME1, NAME_2, ... (one per variable),
+    de-duplicated, in a stable order."""
+    pat = re.compile(rf"^{re.escape(name)}_?(\d+)$")
+    numbered = sorted((int(m.group(1)), v) for k, v in os.environ.items() if (m := pat.match(k)))
+    out: list[str] = []
+    for raw in [os.getenv(name, "")] + [v for _, v in numbered]:
+        for k in raw.split(","):
+            k = k.strip().strip('"').strip("'").strip()
+            if k and k not in out:
+                out.append(k)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Compiler
 # ---------------------------------------------------------------------------
 class RuleCompiler:
     def __init__(self, api_key: str | None = None, models: list[str] | None = None):
         # each provider may have several comma-separated keys (separate quotas)
-        self.keys: dict[str, list[str]] = {
-            name: [k.strip() for k in os.getenv(env, "").split(",") if k.strip()]
-            for name, (_, env) in PROVIDERS.items()}
+        self.keys: dict[str, list[str]] = {name: env_keys(env) for name, (_, env) in PROVIDERS.items()}
         if api_key is not None:
             self.keys["openrouter"] = [api_key] if api_key else []
         self.api_key = any(self.keys.values())  # truthy when any provider is configured

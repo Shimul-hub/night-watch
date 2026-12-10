@@ -7,7 +7,7 @@ import json
 
 from ..keywords import EVENT_FIELDS
 
-PROMPT_VERSION = "v6"
+PROMPT_VERSION = "v7"
 
 _FEATURES = """FEATURES (tonight's history; "earlier" = before this event; window W = events in the W minutes before this event, both ends included; "same X" = shares X with this event). Count = how many; distinct = number of different values; sum/max over amount.
 OUT4 = transfers, MFS cash-outs, card payments, bill payments ("outgoing payments", always said with these four kinds).
@@ -40,7 +40,7 @@ f.failed_logins_20m f.failed_logins_30m f.failed_logins_45m f.failed_logins_60m 
 f.mins_since_fail / f.mins_since_login   minutes since latest earlier failed / successful login, same customer
 f.mins_since_sim_swap / f.mins_since_reset / f.mins_since_device_change   minutes since latest SIM swap / password reset / device change, same customer
 f.last_memo                    memo of latest earlier transfer, same account
-f.last_out_memo                memo of latest earlier transfer or MFS cash-out, same account
+f.last_out_memo                memo of latest earlier transfer OR MFS cash-out, same account (only when cash-outs are named too; "latest earlier transfer memo" = f.last_memo)
 f.last_reset_method            method of latest earlier password reset, same customer
 f.new_device                   new device id of latest earlier device change, same customer
 BUILT-IN FACTS
@@ -90,7 +90,7 @@ CONVENTIONS
 - Empty lists: "one of an empty list of values" -> in []; "none of an empty list" -> not_in []; "all of an empty list of conditions" -> {{"all": []}}; "any of an empty list" -> {{"any": []}}.
 - Pick the keyword whose window, key (same account vs customer vs card/device/payee), kind (count/distinct/sum/largest/minutes since), and current-event inclusion match exactly. If the rule names something NOT defined (other window, risk score, unknown field), use an invented key such as "f.out_count_40m" or "customer.risk_score" (it reads as missing). Never substitute a nearby keyword.
 - The amount = event.amount. Never output facts not stated.
-OUTCOME: approve/hold/decline; "as an account takeover"/"as mule activity"/"as a social engineering scam"/"as card testing"/"as a dormant reactivation"/"with no fraud reason"=NONE. "freeze the account" freeze true (only with DECLINE). "don't check any further rules" stop true; "keep checking the rest" stop false.
+OUTCOME: approve/hold/decline; "as an account takeover"/"as mule activity"/"as a social engineering scam"/"as card testing"/"as a dormant reactivation"/"with no fraud reason"=NONE. freeze true ONLY when the text says "freeze the account" (and only with DECLINE); otherwise freeze false. "don't check any further rules" stop true; "keep checking the rest" stop false.
 
 {_event_fields()}
 {_FEATURES}
