@@ -1,12 +1,13 @@
 """Robustness fuzzer: thousands of mutated / malformed events must never give a
 500 or an exception.   python tools/fuzz.py   (offline, no LLM)"""
 import asyncio, json, random, copy, sys, os
-sys.path.insert(0, '.')
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 for k in list(os.environ):
     if 'API_KEY' in k: del os.environ[k]
 from nightwatch.service import NightWatch
 from collections import Counter
-suite = json.load(open('night_watch_monster_suite.json', encoding='utf-8'))
+suite = json.load(open(str(Path(__file__).resolve().parents[1] / 'nights' / 'monster_suite.json'), encoding='utf-8'))
 events = [d['event'] for n in suite['nights'] for d in n['deliveries']]
 JUNK = [None, True, False, 0, -1, 1.5, 1e309 if False else 10**30, "", "x", [], {}, "2026-13-45T99:00:00+06:00", "NaN", float('nan')]
 def mutate(ev, r):

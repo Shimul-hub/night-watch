@@ -6,5 +6,4 @@ tools
 *.pdf
 *.json.bak
 __pycache__
-Night_Watch_*.json
-night_watch_*.json
+nights

@@ -1,9 +1,9 @@
-"""Replay a Night file (Night_Watch_Night_0.json format) against the service and
+"""Replay a Night file (nights/Night_Watch_Night_0.json format) against the service and
 score every check the way the grader does (status/error, decision,
 reason_codes, matched_rules, actions, balance_after, each fact).
 
-    python tools/replay.py Night_Watch_Night_0.json                  # in-process
-    python tools/replay.py Night_Watch_Night_0.json --url https://x  # deployed
+    python tools/replay.py nights/Night_Watch_Night_0.json                  # in-process
+    python tools/replay.py nights/Night_Watch_Night_0.json --url https://x  # deployed
     python tools/replay.py night.json --sessions 20                  # 20 copies in parallel (isolation/concurrency)
 """
 from __future__ import annotations
@@ -46,7 +46,7 @@ class Client:
     def __init__(self, url: str | None, seed: str | None = None):
         self.url = url
         if url:
-            self.http = httpx.AsyncClient(base_url=url, timeout=10)
+            self.http = httpx.AsyncClient(base_url=url, timeout=10, limits=httpx.Limits(max_connections=None, max_keepalive_connections=200))
         else:
             from nightwatch.env import load_env
             load_env(ROOT / ".env")
