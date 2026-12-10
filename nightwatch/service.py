@@ -4,10 +4,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 from typing import Any
 
 from .facts import FactContext
+from .journal import Journal
 from .keywords import MONEY_IN_TYPES, MONEY_OUT_TYPES
 from .rules.compiler import CompileError, RuleCompiler
 from .rules.model import Ruleset, RuleOutcome, run_ruleset
@@ -27,11 +29,56 @@ def _fmt(v: Any) -> str:
 
 
 class NightWatch:
-    def __init__(self, compiler: RuleCompiler | None = None):
+    def __init__(self, compiler: RuleCompiler | None = None, journal: Journal | None = None):
         self.compiler = compiler or RuleCompiler()
+        self.journal = journal or Journal(os.getenv("NW_JOURNAL_PATH") or None)
         self.sessions: dict[str, Session] = {}
-        self.sequencer = Sequencer(self._apply)
-        self.stats = {"requests": 0, "errors": 0, "sessions": 0}
+        self.sequencer = Sequencer(self._apply, self.journal if self.journal.enabled else None)
+        self.stats = {"requests": 0, "errors": 0, "sessions": 0, "recovered_events": 0}
+
+    # ------------------------------------------------------------------
+    # Crash recovery
+    # ------------------------------------------------------------------
+    async def recover(self) -> int:
+        """Rebuild every night from the journal (deterministic re-application);
+        recorded answers are restored verbatim.  Returns events replayed."""
+        if not self.journal.enabled:
+            return 0
+        n = mismatched = 0
+        far = asyncio.get_running_loop().time() + 3600
+        for rec in self.journal.records():
+            sid = rec.get("sid")
+            if rec.get("k") == "g":
+                s = self.sessions.get(sid)
+                if s is not None:
+                    for q in rec["seqs"]:
+                        s.given_up.add(q)
+                    s.next_seq = max(s.next_seq, max(rec["seqs"]) + 1)
+                continue
+            ev, seq = rec["ev"], rec["seq"]
+            s = self.sessions.get(sid)
+            if s is None:
+                if ev.get("type") != "SESSION_START":
+                    continue
+                s = Session.create(ev)
+                self.sessions[sid] = s
+            if seq in s.answered:
+                continue
+            try:
+                resp = await self._apply(s, ev, far)
+            except Exception:  # noqa: BLE001
+                log.exception("recovery replay failed session=%s seq=%s", sid, seq)
+                resp = None
+            recorded = (rec["st"], rec["b"])
+            if resp is not None and resp != recorded:
+                mismatched += 1
+            s.answered[seq] = (rec["id"], recorded)
+            s.next_seq = max(s.next_seq, seq + 1)
+            n += 1
+        self.stats["recovered_events"] = n
+        log.info("recovered %d events into %d nights (%d answers differed on replay)",
+                 n, len(self.sessions), mismatched)
+        return n
 
     # ------------------------------------------------------------------
     # Entry point

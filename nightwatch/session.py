@@ -95,8 +95,9 @@ class Sequencer:
     """Drives a Session's reorder buffer.  `processor(session, event, deadline)`
     applies one event and returns its (status, body)."""
 
-    def __init__(self, processor):
+    def __init__(self, processor, journal=None):
         self.processor = processor
+        self.journal = journal  # optional write-ahead journal (crash recovery)
 
     async def submit(self, s: Session, event: dict, deadline: float) -> Response:
         seq = event["seq"]
@@ -138,7 +139,9 @@ class Sequencer:
                 except Exception:  # never let one event wedge the night
                     log.exception("processing failed session=%s seq=%s", s.session_id, s.next_seq)
                     resp = (500, {"error": "INTERNAL"})
-                # store before releasing so duplicates see the answer
+                # journal + store before releasing so duplicates (and restarts) see the answer
+                if self.journal is not None:
+                    self.journal.applied(s.session_id, s.next_seq, item.identity, item.event, resp[0], resp[1])
                 s.answered[s.next_seq] = (item.identity, resp)
                 del s.buffer[s.next_seq]
                 s.next_seq += 1
@@ -170,6 +173,8 @@ class Sequencer:
         lowest = min(s.buffer)
         for q in range(s.next_seq, lowest):
             s.given_up.add(q)
+        if self.journal is not None:
+            self.journal.given_up(s.session_id, list(range(s.next_seq, lowest)))
         log.info("session=%s gave up seq %d..%d", s.session_id, s.next_seq, lowest - 1)
         s.next_seq = lowest
         self._kick(s)

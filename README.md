@@ -75,7 +75,13 @@ uvicorn nightwatch.app:app --port 8000 --workers 1
 | `NW_MODELS` | `anthropic/claude-sonnet-5.5,openai/gpt-5.2,google/gemini-3.8-flash` | Ensemble, highest rank first |
 | `NW_DECISION_POLICY` | `severity` | `severity` or `first` |
 | `NW_CACHE_PATH` | `data/compile_cache.json` | Persistent compile cache |
+| `NW_JOURNAL_PATH` | *(off)* | Write-ahead journal for crash recovery. Point it at a persistent disk, e.g. `/var/data/journal.jsonl` |
+| `NW_LLM_CONCURRENCY` | `24` | Max concurrent LLM calls (smooths provider rate limits) |
 | `LOG_LEVEL` | `INFO` | Logging level |
+
+### Crash recovery
+
+With `NW_JOURNAL_PATH` set, every applied event, its answer, and every given-up seq is appended to a JSON-lines journal before the answer leaves the process. On restart the journal is replayed through the same deterministic pipeline. Ledgers, holds, freezes, history and live rulesets are rebuilt, and the recorded answers are restored verbatim, so a duplicate sent after a restart still gets its original answer. A record torn by a crash mid-write is skipped safely. To survive container restarts on Render, attach a persistent disk at `/var/data` and also set `NW_CACHE_PATH=/var/data/compile_cache.json`.
 
 ## Testing
 
@@ -85,6 +91,18 @@ python tools/replay.py Night_Watch_Night_0.json --seed tests/golden_rules.json -
 python tools/replay.py Night_Watch_Night_0.json --url https://<deployed>   # against the live service
 python tools/bench_models.py tests/golden_rules.json <model,model,...>     # compiler accuracy + latency
 ```
+
+### Test suite (offline, deterministic: `python -m pytest`)
+
+| Suite | What it proves |
+|---|---|
+| `test_engine.py` | Hard cases: holds, verdicts, capacity, freeze, INTERNAL, insufficient funds, duplicates, PAYLOAD_MISMATCH, STALE_SEQ, gap timeout, out-of-order waves, every validation error, windows, severity, isolation |
+| `test_differential_features.py` | Every feature and built-in fact against an **independent reference implementation**, on 400 random histories packed at window edges (W min, ±1 s), checking both value and type. Mutation-tested: off-by-one windows, rounding, and current-event inclusion are all caught |
+| `test_chaos.py` | Random nights replayed with shuffled waves and duplicates (also 12 nights at once on one engine) must equal in-order runs. An independent ledger oracle re-derives every `balance_after`, and a ddmin minimizer shrinks any failure to a minimal repro |
+| `test_rules_lifecycle.py` | Compile failure on start or update, slow compiles, partial rulesets, disabled rules |
+| `test_recovery.py` | Crash mid-night → journal replay → identical answers, given-up seqs survive, torn records are skipped |
+
+`tools/paraphrase_check.py` checks that every wording in `tests/paraphrases.json` compiles to the same (expected) rule.
 
 `tools/replay.py` plays a night the way the grader does (sequential waves, staggered out-of-order blocks, many sessions at once) and scores every graded field.
 

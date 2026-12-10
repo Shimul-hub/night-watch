@@ -126,8 +126,9 @@ async def play_in_order(events: list[dict]) -> dict[int, tuple]:
     return res
 
 
-async def play_chaos(events: list[dict], rng: random.Random, dup_rate=0.3, max_wave=5) -> tuple[dict, list]:
-    eng = new_engine()
+async def play_chaos(events: list[dict], rng: random.Random, dup_rate=0.3, max_wave=5,
+                     eng: NightWatch | None = None) -> tuple[dict, list]:
+    eng = eng or new_engine()
     first = await eng.handle(json.dumps(events[0]).encode())
     res = {1: first}
     dups: list[tuple[int, tuple]] = []
@@ -260,3 +261,35 @@ def test_drop_gives_up_and_late_copy_is_stale():
             assert r == ref_ans[seq], (seq, r, ref_ans[seq])
         assert await eng.handle(json.dumps(dropped).encode()) == (409, {"error": "STALE_SEQ"})
     asyncio.run(go())
+
+
+def test_many_chaotic_nights_concurrently_on_one_engine():
+    """Isolation + concurrency: 12 nights interleaved on one engine, each with
+    shuffled/duplicated waves, must answer exactly like 12 isolated in-order runs."""
+    async def go():
+        nights = []
+        for k in range(12):
+            rng = random.Random(1000 + k)
+            nights.append(materialise(new_engine(), f"S-par-{k}", gen_night(rng, 35), capacity=2, gap_ms=1500))
+        refs = [await play_in_order(ev) for ev in nights]
+        shared = new_engine()
+        outs = await asyncio.gather(*(play_chaos(ev, random.Random(k), eng=shared) for k, ev in enumerate(nights)))
+        for k, ((got, dups), ref) in enumerate(zip(outs, refs)):
+            assert got == ref, f"night {k} diverged"
+            for seq, r in dups:
+                assert r == ref[seq], f"night {k} duplicate seq {seq}"
+            assert not ledger_oracle(nights[k], ref)
+    asyncio.run(go())
+
+
+def test_minimiser_shrinks_a_planted_failure():
+    rng = random.Random(3)
+    events = materialise(new_engine(), "S-min", gen_night(rng, 40), capacity=3, gap_ms=1500)
+
+    def fails(evs):  # "bug" needs a LOGIN followed later by a CARD_TXN
+        types = [e["type"] for e in evs]
+        return "LOGIN" in types and "CARD_TXN" in types[types.index("LOGIN"):]
+    assert fails(events)
+    small = minimise(events, fails)
+    assert fails(small) and len(small) == 3, [e["type"] for e in small]
+    assert [e["seq"] for e in small] == [1, 2, 3]

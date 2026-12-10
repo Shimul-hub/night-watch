@@ -1,0 +1,204 @@
+[
+ {
+  "group": "card-testing",
+  "expected": {
+   "when": {
+    "all": [
+     {
+      "fact": "f.small_card_10m",
+      "op": "gte",
+      "value": 3
+     },
+     {
+      "fact": "event.entry_mode",
+      "op": "eq",
+      "value": "ONLINE"
+     }
+    ]
+   },
+   "decision": "DECLINE",
+   "reason": "CARD_TESTING",
+   "freeze": true,
+   "stop": true
+  },
+  "texts": [
+   "If the same card made 3 or more card payments of no more than 100 Taka each in the 10 minutes before this one, and this card payment is made online, decline it as card testing, freeze the account, and don't check any further rules.",
+   "Decline it as card testing and freeze the account when both of these hold: at least 3 earlier card payments on this card in the 10 minutes before this event were 100 Taka or less, and the card is used online. Don't check any further rules.",
+   "Two things together mean card testing: the card was used online, and in the 10 minutes before this one the same card made 3 or more card payments of 100 Taka or less. Then decline it as card testing, freeze the account and don't check any further rules."
+  ]
+ },
+ {
+  "group": "mule-fanin",
+  "expected": {
+   "when": {
+    "all": [
+     {
+      "fact": "f.senders_15m",
+      "op": "gte",
+      "value": 4
+     },
+     {
+      "fact": "event.amount",
+      "op": "gte",
+      "value": 5000
+     }
+    ]
+   },
+   "decision": "HOLD",
+   "reason": "MULE_ACTIVITY",
+   "freeze": false,
+   "stop": false
+  },
+  "texts": [
+   "Hold it for the analysts as mule activity and keep checking the rest if 4 or more different accounts sent transfers to this payee's account in the 15 minutes before this event, counting this transfer too, and the amount is at least 5000 Taka.",
+   "When the amount is 5000 Taka or more and the number of different accounts that sent transfers to the same payee account in the 15 minutes before this one, this transfer included, is 4 or more, hold it as mule activity. Keep checking the rest.",
+   "If both the payee's account received transfers from at least 4 different accounts in the 15 minutes before this event (this one counted), and the amount is 5000 or more, then hold it for the analysts as mule activity and keep checking the rest."
+  ]
+ },
+ {
+  "group": "dormant",
+  "expected": {
+   "when": {
+    "all": [
+     {
+      "fact": "event.customer.last_active_days",
+      "op": "gte",
+      "value": 365
+     },
+     {
+      "any": [
+       {
+        "fact": "f.mins_since_device_change",
+        "op": "lte",
+        "value": 30
+       },
+       {
+        "fact": "f.mins_since_reset",
+        "op": "lte",
+        "value": 30
+       }
+      ]
+     }
+    ]
+   },
+   "decision": "DECLINE",
+   "reason": "DORMANT_REACTIVATION",
+   "freeze": false,
+   "stop": true
+  },
+  "texts": [
+   "If the customer was last active 365 or more days before tonight, and either their device was changed 30 minutes ago or less or their password was reset 30 minutes ago or less, decline it as a dormant reactivation and don't check any further rules.",
+   "Decline it as a dormant reactivation, and don't check any further rules, when the customer had been inactive for at least 365 days before tonight and on top of that either the latest device change was no more than 30 minutes ago or the latest password reset was no more than 30 minutes ago.",
+   "A customer last active 365 days or more before tonight who, within the last 30 minutes or less, either changed device or reset the password: decline it as a dormant reactivation and don't check any further rules."
+  ]
+ },
+ {
+  "group": "scam-elderly",
+  "expected": {
+   "when": {
+    "all": [
+     {
+      "fact": "event.customer.age_band",
+      "op": "eq",
+      "value": "60+"
+     },
+     {
+      "fact": "counterparty.is_new",
+      "op": "eq",
+      "value": true
+     },
+     {
+      "fact": "event.memo",
+      "op": "contains_any",
+      "value": [
+       "prize",
+       "lottery",
+       "পুরস্কার"
+      ]
+     }
+    ]
+   },
+   "decision": "HOLD",
+   "reason": "SOCIAL_ENGINEERING_SCAM",
+   "freeze": false,
+   "stop": false
+  },
+  "texts": [
+   "If the customer is aged 60 or more, it's a transfer to a payee they have never paid before, and the memo contains any of these, ignoring case: \"prize\", \"lottery\", \"পুরস্কার\", hold it for the analysts as a social engineering scam and keep checking the rest.",
+   "Hold it as a social engineering scam and keep checking the rest when three things come together: the memo contains any of these, ignoring case: \"prize\", \"lottery\", \"পুরস্কার\"; the payee is one this customer has never paid before; and the customer is aged 60 or more."
+  ]
+ },
+ {
+  "group": "not-group",
+  "expected": {
+   "when": {
+    "all": [
+     {
+      "fact": "event.amount",
+      "op": "gt",
+      "value": 20000
+     },
+     {
+      "not": {
+       "any": [
+        {
+         "fact": "txn.geo_is_home",
+         "op": "eq",
+         "value": true
+        },
+        {
+         "fact": "f.mins_since_login",
+         "op": "lte",
+         "value": 10
+        }
+       ]
+      }
+     }
+    ]
+   },
+   "decision": "HOLD",
+   "reason": "ACCOUNT_TAKEOVER",
+   "freeze": false,
+   "stop": false
+  },
+  "texts": [
+   "If the amount is more than 20000 and it is not the case that either the payment was made in the customer's home city or the customer logged in successfully 10 minutes ago or less, hold it as an account takeover and keep checking the rest.",
+   "Hold it for the analysts as an account takeover, and keep checking the rest, when the amount is more than 20000 Taka and it is not the case that any one of these holds: whether the event was made in the customer's home city equals true; the latest successful login was no more than 10 minutes ago."
+  ]
+ },
+ {
+  "group": "approve-salary",
+  "expected": {
+   "when": {
+    "all": [
+     {
+      "fact": "event.customer.segment",
+      "op": "in",
+      "value": [
+       "SALARIED",
+       "BUSINESS"
+      ]
+     },
+     {
+      "fact": "event.rail",
+      "op": "neq",
+      "value": "RTGS"
+     },
+     {
+      "fact": "f.out_count_30m",
+      "op": "lt",
+      "value": 2
+     }
+    ]
+   },
+   "decision": "APPROVE",
+   "reason": "NONE",
+   "freeze": false,
+   "stop": true
+  },
+  "texts": [
+   "Approve it with no fraud reason and don't check any further rules if the customer's segment is one of salaried or business customers, the rail is not equal to \"RTGS\", and the account made less than 2 outgoing payments (transfers, MFS cash-outs, card payments or bill payments) in the 30 minutes before this one.",
+   "When all of these are met: the customer is one of the salaried or business customers, the rail is something other than RTGS, and the number of outgoing payments (transfers, MFS cash-outs, card payments or bill payments) from the same account in the 30 minutes before this one is less than 2, approve it with no fraud reason. Don't check any further rules."
+  ]
+ }
+]

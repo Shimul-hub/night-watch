@@ -170,6 +170,7 @@ class RuleCompiler:
         self._cache: dict[str, dict] = {}
         self._inflight: dict[str, asyncio.Task] = {}
         self._client: httpx.AsyncClient | None = None
+        self._gate = asyncio.Semaphore(int(os.getenv("NW_LLM_CONCURRENCY", "24")))
         self._load_cache()
 
     # -- cache -------------------------------------------------------------
@@ -224,10 +225,11 @@ class RuleCompiler:
         if model.startswith(("openai/gpt-5", "google/gemini")):
             payload["reasoning"] = {"effort": "low"}
         t0 = time.perf_counter()
-        r = await self._http().post(
-            OPENROUTER_URL, json=payload,
-            headers={"Authorization": f"Bearer {self.api_key}", "X-Title": "night-watch"},
-        )
+        async with self._gate:  # smooth bursts of concurrent nights (provider rate limits)
+            r = await self._http().post(
+                OPENROUTER_URL, json=payload,
+                headers={"Authorization": f"Bearer {self.api_key}", "X-Title": "night-watch"},
+            )
         r.raise_for_status()
         data = r.json()
         content = data["choices"][0]["message"].get("content") or ""
@@ -248,9 +250,13 @@ class RuleCompiler:
             except httpx.HTTPStatusError as e:
                 last = e
                 self.stats["llm_errors"] += 1
-                log.warning("model %s HTTP %s: %s", model, e.response.status_code, e.response.text[:200])
-                if e.response.status_code in (400, 401, 402, 403, 404):
-                    break  # not transient for this model
+                code, body = e.response.status_code, e.response.text[:300]
+                log.warning("model %s HTTP %s: %s", model, code, body)
+                transient = code == 429 or code >= 500 or (code == 402 and "in-flight" in body)
+                if not transient:
+                    break  # e.g. bad request / no credits for this model: try other models
+                await asyncio.sleep(min(2.0, 0.6 * (attempt + 1)))
+                continue
             except (CompileError, ValueError, KeyError, httpx.HTTPError, asyncio.TimeoutError) as e:
                 last = e
                 self.stats["llm_errors"] += 1

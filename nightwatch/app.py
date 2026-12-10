@@ -30,9 +30,11 @@ engine: NightWatch | None = None
 async def lifespan(_app: FastAPI):
     global engine
     engine = NightWatch()
+    await engine.recover()  # no-op unless NW_JOURNAL_PATH is set
     try:
         yield
     finally:
+        engine.journal.close()
         await engine.compiler.aclose()
 
 
