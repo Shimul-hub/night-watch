@@ -60,7 +60,7 @@ async def decide(request: Request) -> Response:
 @app.get("/stats")
 async def stats() -> Response:
     return _json(200, {**engine.stats, "live_sessions": len(engine.sessions),
-                       "models": engine.compiler.models})
+                       "models": engine.compiler.models, "compiler": engine.compiler.stats})
 
 
 @app.exception_handler(Exception)

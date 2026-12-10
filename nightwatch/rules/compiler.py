@@ -165,6 +165,8 @@ class RuleCompiler:
         self.models = models or [m.strip() for m in os.getenv("NW_MODELS", DEFAULT_MODELS).split(",") if m.strip()]
         self.fallback_models = [m.strip() for m in os.getenv("NW_FALLBACK_MODELS", DEFAULT_FALLBACK).split(",") if m.strip()]
         self._system = system_prompt()
+        self.stats = {"compiled": 0, "cache_hits": 0, "consensus": 0, "no_consensus": 0,
+                      "fallback_used": 0, "failed": 0, "llm_errors": 0}
         self._cache: dict[str, dict] = {}
         self._inflight: dict[str, asyncio.Task] = {}
         self._client: httpx.AsyncClient | None = None
@@ -212,7 +214,9 @@ class RuleCompiler:
             "temperature": 0,
             "max_tokens": 2000,
             "messages": [
-                {"role": "system", "content": self._system},
+                {"role": "system", "content": (
+                    [{"type": "text", "text": self._system, "cache_control": {"type": "ephemeral"}}]
+                    if model.startswith("anthropic/") else self._system)},
                 {"role": "user", "content": user_prompt(text)},
             ],
             "response_format": {"type": "json_object"},
@@ -243,10 +247,14 @@ class RuleCompiler:
                 return await asyncio.wait_for(self._ask(model, text), timeout=remaining)
             except httpx.HTTPStatusError as e:
                 last = e
+                self.stats["llm_errors"] += 1
+                log.warning("model %s HTTP %s: %s", model, e.response.status_code, e.response.text[:200])
                 if e.response.status_code in (400, 401, 402, 403, 404):
                     break  # not transient for this model
             except (CompileError, ValueError, KeyError, httpx.HTTPError, asyncio.TimeoutError) as e:
                 last = e
+                self.stats["llm_errors"] += 1
+                log.warning("model %s failed: %r", model, e)
             await asyncio.sleep(0.2 * (attempt + 1))
         raise CompileError(f"{model}: {last!r}")
 
@@ -285,18 +293,22 @@ class RuleCompiler:
                     key = canonical_key(rule)
                     votes.setdefault(key, []).append((rank, rule))
                     if len(votes[key]) >= 2 or len(self.models) == 1:
+                        self.stats["consensus"] += 1
                         return min(votes[key], key=lambda x: x[0])[1]
         finally:
             for t in tasks:
                 if not t.done():
                     t.cancel()
         if votes:
+            self.stats["no_consensus"] += 1
             log.warning("no consensus for rule (%d distinct answers)", len(votes))
             return best_so_far()
         # Every primary model failed: walk the fallback chain one by one.
         for m in self.fallback_models:
             try:
-                return await self._ask_retry(m, text, loop.time() + 15)
+                rule = await self._ask_retry(m, text, loop.time() + 15)
+                self.stats["fallback_used"] += 1
+                return rule
             except CompileError as e:
                 errors.append(str(e)[:300])
         raise CompileError("all models failed: " + "; ".join(errors))
@@ -304,15 +316,24 @@ class RuleCompiler:
     async def compile_text(self, text: str) -> dict:
         key = self.text_key(text)
         if key in self._cache:
+            self.stats["cache_hits"] += 1
             return self._cache[key]
         task = self._inflight.get(key)
-        if task is None:
+        owner = task is None
+        if owner:
             task = asyncio.create_task(self._consensus(text))
             self._inflight[key] = task
             task.add_done_callback(lambda _t, k=key: self._inflight.pop(k, None))
-        rule = await asyncio.shield(task)
-        self._cache[key] = rule
-        self._save_cache()
+        try:
+            rule = await asyncio.shield(task)
+        except Exception:
+            if owner:
+                self.stats["failed"] += 1
+            raise
+        if owner:  # count/persist each distinct rule text once
+            self.stats["compiled"] += 1
+            self._cache[key] = rule
+            self._save_cache()
         unknown = unknown_facts(rule["when"])
         if unknown:
             log.info("rule reads facts outside the keyword table (treated as missing): %s", unknown)

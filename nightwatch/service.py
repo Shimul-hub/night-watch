@@ -106,8 +106,13 @@ class NightWatch:
                     return default_only
                 return await previous
 
+        # What to use if this compilation is not ready in time: the ruleset that
+        # was live before it (same as a failed compilation), else the default.
+        if initial or previous is None:
+            s.ruleset_fallback = default_only
+        elif previous.done() and not previous.cancelled() and previous.exception() is None:
+            s.ruleset_fallback = previous.result()
         s.ruleset_future = asyncio.ensure_future(build())
-        s.ruleset_fallback = default_only if (initial or s.ruleset_fallback is None) else s.ruleset_fallback
 
     async def _live_ruleset(self, s: Session, deadline: float) -> Ruleset:
         fut = s.ruleset_future
