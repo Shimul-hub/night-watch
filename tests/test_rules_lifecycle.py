@@ -97,3 +97,15 @@ def test_disabled_rules_are_skipped_and_not_compiled():
         _, b = await n.send(n.transfer(1, 100))
         assert b["matched_rules"] == ["R-0"]
     asyncio.run(go())
+
+
+def test_inclusion_repair_only_on_clear_cue():
+    from nightwatch.rules.compiler import repair_inclusion
+    r = {"when": {"fact": "f.senders_to_cp_60m", "op": "gte", "value": 4}, "decision": "HOLD",
+         "reason": "MULE_ACTIVITY", "freeze": False, "stop": False}
+    fixed = repair_inclusion(r, "... in the 60 minutes before this event, not counting this transfer, is at least 4 ...")
+    assert fixed["when"]["fact"] == "f.payers_60m"
+    assert repair_inclusion(r, "... counting this transfer too ...")["when"]["fact"] == "f.senders_to_cp_60m"
+    assert repair_inclusion(r, "no cue at all")["when"]["fact"] == "f.senders_to_cp_60m"
+    back = dict(r, when={"not": {"fact": "f.payers_60m", "op": "gte", "value": 4}})
+    assert repair_inclusion(back, "counting this one too")["when"]["not"]["fact"] == "f.senders_to_cp_60m"

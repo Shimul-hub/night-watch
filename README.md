@@ -51,7 +51,10 @@ GET  /stats   -> operational counters (not used by the grader)
 ### Rule compilation: accurate, deterministic, never blocking
 
 * **Off the critical path.** `SESSION_START` and `RULES_UPDATE` are acknowledged at once (the expected answer is always `ACK`). Compilation runs in the background, and the first event that actually needs the rules waits for it within its own time budget.
-* **Ensemble consensus.** Several strong models (via OpenRouter, temperature 0) compile each rule in parallel. Each output is validated against the grammar (operators, value types, enums, freeze only with DECLINE) and reduced to a canonical form that keeps the meaning (all/any flattened and sorted, undefined keywords collapsed to "missing"). The **first form two models agree on wins**. If no two agree, the highest-ranked model's valid answer is used.
+* **Multi-provider, any OpenAI-compatible API.** Groq, OpenRouter, Gemini and Cerebras are supported, each with **several API keys** (comma-separated). Every (model, key) pair is its own slot with its own rate-limit budget. The best available model is picked automatically; paid OpenRouter models are used only when the account has credit.
+* **Per-rule majority vote.** Three slots compile each ruleset in parallel (all rules of a ruleset in one batched call, temperature 0). Each output is validated against the grammar (operators, value types, enums, freeze only with DECLINE) and reduced to a canonical form that keeps the meaning (all/any flattened and sorted, undefined keywords collapsed to "missing"). **Each rule takes the form most voters agree on**, so the sampling noise of a single call is outvoted. Without agreement by the soft deadline (4.5 s), the best-ranked valid answer is used.
+* **Rate-limit aware routing.** `retry-after` and `x-ratelimit-reset-*` headers put a slot on cooldown, and calls move to the next free slot or the fallback models. Identical rule texts compiling at the same moment share one call.
+* **Deterministic repairs.** A post-pass fixes the one confusion the models make most: payee-sender features that include versus exclude the current transfer, swapped only when the text has an unambiguous cue.
 * **Content-addressed cache.** The same rule text always compiles to the same rule, across concurrent nights and restarts (in memory and on disk).
 * **Failure semantics follow the spec (§1.8).** If `SESSION_START` fails, the night runs on the default only. If `RULES_UPDATE` fails, the previous ruleset stays live.
 
@@ -63,7 +66,7 @@ Rules run in `(priority, id)` order until a matching `stop` rule. The **most sev
 
 ```bash
 pip install -r requirements-dev.txt
-echo OPENROUTER_API_KEY=sk-or-... > .env        # never commit this file
+echo GROQ_API_KEY=gsk_key1,gsk_key2,gsk_key3 > .env   # never commit this file
 uvicorn nightwatch.app:app --port 8000 --workers 1
 ```
 
@@ -71,8 +74,12 @@ uvicorn nightwatch.app:app --port 8000 --workers 1
 
 | Env var | Default | Meaning |
 |---|---|---|
-| `OPENROUTER_API_KEY` | — | LLM access for rule compilation |
-| `NW_MODELS` | `anthropic/claude-sonnet-5.5,openai/gpt-5.2,google/gemini-3.8-flash` | Ensemble, highest rank first |
+| `GROQ_API_KEY` | — | Groq keys, comma-separated (each key is an independent rate-limit budget) |
+| `OPENROUTER_API_KEY` / `GEMINI_API_KEY` / `CEREBRAS_API_KEY` | — | Optional further providers, comma-separated keys |
+| `NW_MODELS` | *(auto)* | Override the model ranking, e.g. `groq:openai/gpt-oss-120b,openrouter:anthropic/claude-sonnet-5.5` |
+| `NW_FALLBACK_MODELS` | `anthropic/claude-haiku-5.5,groq:openai/gpt-oss-20b` | Used when every primary slot is cooling down |
+| `NW_STRATEGY` | *(auto)* | `consensus` (vote) or `route` (single fastest free slot) |
+| `NW_SOFT_DEADLINE_S` / `NW_HARD_DEADLINE_S` | `4.5` / `25` | Stop waiting for agreement / give up on primaries |
 | `NW_DECISION_POLICY` | `severity` | `severity` or `first` |
 | `NW_CACHE_PATH` | `data/compile_cache.json` | Persistent compile cache |
 | `NW_JOURNAL_PATH` | *(off)* | Write-ahead journal for crash recovery. Point it at a persistent disk, e.g. `/var/data/journal.jsonl` |
@@ -89,7 +96,9 @@ With `NW_JOURNAL_PATH` set, every applied event, its answer, and every given-up 
 python -m pytest -q                                              # engine hard cases (offline)
 python tools/replay.py Night_Watch_Night_0.json --seed tests/golden_rules.json --sessions 50
 python tools/replay.py Night_Watch_Night_0.json --url https://<deployed>   # against the live service
-python tools/bench_models.py tests/golden_rules.json <model,model,...>     # compiler accuracy + latency
+python tools/replay.py night_watch_monster_suite.json --sessions 5         # 22 adversarial nights, real LLM compile
+python tools/bench_batch.py tests/golden_rules.json --size 4               # compiler accuracy, production batching
+python tools/bench_models.py tests/golden_rules.json <model,model,...>     # per-model accuracy + latency
 ```
 
 ### Test suite (offline, deterministic: `python -m pytest`)
@@ -104,21 +113,23 @@ python tools/bench_models.py tests/golden_rules.json <model,model,...>     # com
 
 `tools/paraphrase_check.py` checks that every wording in `tests/paraphrases.json` compiles to the same (expected) rule.
 
-`tools/replay.py` plays a night the way the grader does (sequential waves, staggered out-of-order blocks, many sessions at once) and scores every graded field.
+`tools/replay.py` plays a night the way the grader does (sequential waves, staggered out-of-order blocks, many sessions at once) and scores every graded field. It also runs suite files with many nights (parallel groups, timed late deliveries).
+
+`night_watch_monster_suite.json` has 22 adversarial nights: thresholds at equality, current-event inclusion, missing vs. null vs. empty string, bool vs. int, Unicode NFC, a 30-request out-of-order burst, hold capacity and hour rollover, INTERNAL verdicts, freeze precedence, invalid-seq resurrection, idempotency collisions, cross-session isolation, gap timeout, nested logic, empty groups, priority ties. **Result: 703/703 checks; 3715/3715 with 5 copies of every night (plus Night 0) running concurrently**, all with live LLM compilation.
 
 `tests/golden_rules.json` holds hard phrasings with their exact expected compilation: nesting, `not`, empty lists, type mismatches, undefined windows, plain-word enums, Bangla text.
 
 ## Tech stack
 
 * **Python 3.12**, **FastAPI** + **Uvicorn** (one asyncio process), **httpx** (async LLM client)
-* **OpenRouter** for LLM access. The rule-compilation ensemble is Anthropic Claude Sonnet, OpenAI GPT and Google Gemini.
-* **Docker** image, deployed on **Railway** (single replica, `/health` health check)
+* **Groq** (OpenAI gpt-oss-120b, with qwen and gpt-oss-20b as fallbacks) for LLM access; OpenRouter (Anthropic Claude, OpenAI GPT, Google Gemini), Gemini and Cerebras also supported.
+* **Docker** image, deployed on **Render** (single instance, `/health` health check, auto-deploy off)
 * **pytest** for tests
 
 ## AI tools used
 
 * **Claude Code** (Anthropic), an AI coding assistant, was used to design, write and test this service, as the rulebook allows. Every team member can explain the code.
-* At runtime, LLMs (listed above, via OpenRouter) **only translate the risk desk's English rule texts** into the rule language. Every decision, balance and feature is computed by deterministic code. Nothing is hard-coded: there are no stored answers and no Night 0 special cases.
+* At runtime, LLMs (listed above) **only translate the risk desk's English rule texts** into the rule language. Every decision, balance and feature is computed by deterministic code. Nothing is hard-coded: there are no stored answers and no Night 0 special cases.
 
 ## Credits
 

@@ -48,6 +48,8 @@ class Client:
         if url:
             self.http = httpx.AsyncClient(base_url=url, timeout=10)
         else:
+            from nightwatch.env import load_env
+            load_env(ROOT / ".env")
             from nightwatch.service import NightWatch
             self.engine = NightWatch()
             if seed:  # pre-compiled rules (offline testing of the engine itself)
@@ -74,11 +76,14 @@ async def run_night(client: Client, night: dict, sid_suffix: str = "", verbose: 
         d["event"]["session_id"] += sid_suffix
     waves = night.get("waves", [])
     results: dict[int, tuple] = {}
+    t_start = time.perf_counter()
 
     async def deliver(idx: int, delay: float = 0.0):
         if delay:
             await asyncio.sleep(delay)
         d = deliveries[idx]
+        if "delivery_delay_ms" in d:  # local-runner extension: absolute send time from night start
+            await asyncio.sleep(max(0.0, t_start + d["delivery_delay_ms"] / 1000 - time.perf_counter()))
         results[idx] = await client.send(d["event"])
 
     i = 0
@@ -128,17 +133,31 @@ async def main() -> None:
     a = ap.parse_args()
     client = Client(a.url, a.seed)
     grand_p = grand_t = 0
-    for path in a.night:
-        night = json.loads(Path(path).read_text(encoding="utf-8"))
-        print(f"night {night.get('night')} ({path})")
+    failed_nights: list[str] = []
+
+    async def one(night: dict) -> tuple[int, int]:
         runs = await asyncio.gather(*(run_night(client, night, f"" if k == 0 else f"#{k}", verbose=(k == 0))
                                       for k in range(a.sessions)))
-        p = sum(r[0] for r in runs)
-        t = sum(r[1] for r in runs)
-        grand_p += p
-        grand_t += t
-        print(f"  => {p}/{t} checks passed")
-    print(f"TOTAL {grand_p}/{grand_t}")
+        return sum(r[0] for r in runs), sum(r[1] for r in runs)
+
+    for path in a.night:
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+        nights = doc["nights"] if "nights" in doc else [doc]   # suite file or a single night
+        groups: dict[str, list[dict]] = {}
+        for n in nights:  # nights sharing a parallel_group run concurrently
+            g = (n.get("test_meta") or {}).get("parallel_group") or n.get("night")
+            groups.setdefault(g, []).append(n)
+        for g, members in groups.items():
+            for n in members:
+                print(f"night {n.get('night')} ({path}) {(n.get('test_meta') or {}).get('name', '')}")
+            res = await asyncio.gather(*(one(n) for n in members))
+            for n, (p, t) in zip(members, res):
+                grand_p += p
+                grand_t += t
+                print(f"  => {n.get('night')}: {p}/{t} checks passed")
+                if p != t:
+                    failed_nights.append(n.get("night"))
+    print(f"TOTAL {grand_p}/{grand_t}" + (f"  failing nights: {failed_nights}" if failed_nights else ""))
 
 
 if __name__ == "__main__":

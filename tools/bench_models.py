@@ -5,6 +5,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from nightwatch.env import load_env
 load_env()
 from nightwatch.rules.compiler import RuleCompiler, canonical_key, clean_rule
+from nightwatch.rules.prompt import user_prompt
 
 CASES = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 MODELS = sys.argv[2].split(",")
@@ -16,7 +17,7 @@ async def main():
         async def one(case):
             t0 = time.perf_counter()
             try:
-                got = await c._ask(m, case["text"])
+                got = clean_rule(await c._ask(m, user_prompt(case["text"])))
             except Exception as e:
                 return False, time.perf_counter()-t0, repr(e)[:200]
             good = canonical_key(got) == canonical_key(clean_rule(case["expected"]))

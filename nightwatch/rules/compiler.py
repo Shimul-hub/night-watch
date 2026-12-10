@@ -27,13 +27,37 @@ import httpx
 
 from ..keywords import DECISIONS, KNOWN_FACTS, OPERATORS, REASONS
 from .model import CompiledRule, Ruleset
-from .prompt import PROMPT_VERSION, system_prompt, user_prompt
+from .prompt import PROMPT_VERSION, batch_prompt, system_prompt, user_prompt
 
 log = logging.getLogger("nightwatch.compiler")
 
-OPENROUTER_URL = os.getenv("OPENROUTER_URL", "https://openrouter.ai/api/v1/chat/completions")
-DEFAULT_MODELS = "anthropic/claude-sonnet-5.5,openai/gpt-5.2,google/gemini-3.8-flash"
-DEFAULT_FALLBACK = "anthropic/claude-haiku-5.5,deepseek/deepseek-v4-pro"
+# OpenAI-compatible chat endpoints. A model is written "provider:model";
+# a bare name ("anthropic/claude-sonnet-5.5") means OpenRouter.
+PROVIDERS: dict[str, tuple[str, str]] = {
+    "openrouter": (os.getenv("OPENROUTER_URL", "https://openrouter.ai/api/v1/chat/completions"), "OPENROUTER_API_KEY"),
+    "groq": ("https://api.groq.com/openai/v1/chat/completions", "GROQ_API_KEY"),
+    "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "GEMINI_API_KEY"),
+    "cerebras": ("https://api.cerebras.ai/v1/chat/completions", "CEREBRAS_API_KEY"),
+}
+# Ranked candidates per provider (best first). Only providers with a key are used;
+# OpenRouter's paid models only when that account has credit.
+CANDIDATES: dict[str, list[str]] = {
+    "openrouter": ["anthropic/claude-sonnet-5.5", "openai/gpt-5.2", "google/gemini-3.8-flash"],
+    "gemini": ["gemini:gemini-2.5-flash"],
+    "groq": ["groq:openai/gpt-oss-120b", "groq:qwen/qwen3.8-27b", "groq:openai/gpt-oss-20b"],
+    "cerebras": ["cerebras:gpt-oss-120b"],
+}
+DEFAULT_FALLBACK = "anthropic/claude-haiku-5.5,groq:openai/gpt-oss-20b"
+
+
+def split_model(spec: str) -> tuple[str, str, int]:
+    """'groq@1:openai/gpt-oss-120b' -> ('groq', 'openai/gpt-oss-120b', 1).
+    The @n picks the n-th key of a provider (each key is its own quota)."""
+    head, sep, rest = spec.partition(":")
+    prov, _, idx = head.partition("@")
+    if sep and prov in PROVIDERS and prov != "openrouter":
+        return prov, rest, int(idx or 0)
+    return "openrouter", spec, 0
 CALL_TIMEOUT_S = float(os.getenv("NW_LLM_TIMEOUT_S", "20"))
 SOFT_DEADLINE_S = float(os.getenv("NW_SOFT_DEADLINE_S", "4.5"))   # stop waiting for agreement
 HARD_DEADLINE_S = float(os.getenv("NW_HARD_DEADLINE_S", "25"))    # give up on primaries
@@ -42,6 +66,28 @@ CACHE_PATH = Path(os.getenv("NW_CACHE_PATH", "data/compile_cache.json"))
 
 class CompileError(Exception):
     pass
+
+
+def _parse_duration(v: str) -> float | None:
+    """'26.8s', '1m2.5s', '450ms', '7' -> seconds."""
+    import re
+    v = v.strip()
+    try:
+        return float(v)
+    except ValueError:
+        pass
+    total, found = 0.0, False
+    for num, unit in re.findall(r"([0-9.]+)(ms|h|m|s)", v):
+        found = True
+        total += float(num) * {"ms": 0.001, "s": 1, "m": 60, "h": 3600}[unit]
+    return total if found else None
+
+
+async def _pick(batch: "asyncio.Future", rid: str) -> dict:
+    got = await asyncio.shield(batch)
+    if rid not in got:
+        raise CompileError(f"rule {rid} missing from batch answer")
+    return got[rid]
 
 
 # ---------------------------------------------------------------------------
@@ -128,6 +174,50 @@ def _canon_cond(c: dict) -> Any:
     return {"fact": c["fact"], "op": c["op"], "value": v}
 
 
+# Same-window feature pairs that differ only in whether the current event counts.
+_INCLUSION_PAIRS = {"f.senders_to_cp_60m": "f.payers_60m", "f.out_sum_30m_inc": "f.out_sum_30m"}
+_EXCLUDE_CUES = ("not counting this", "not count this", "this one not counted", "this transfer not counted",
+                 "excluding this", "not including this", "without counting this", "this one is not counted")
+_INCLUDE_CUES = ("counting this", "including this", "this one included", "this transfer included",
+                 "this one counted", "this transfer too", "this one too", "this payment too", "this one also counts")
+
+
+def repair_inclusion(rule: dict, text: str) -> dict:
+    """Deterministic guard for the one distinction models most often miss: the
+    desk says explicitly whether the current event counts.  Only acts when the
+    text gives a single unambiguous cue and the rule reads exactly one member
+    of an inclusive/exclusive pair."""
+    low = " ".join(text.lower().split())
+    exclude = any(c in low for c in _EXCLUDE_CUES)
+    include = any(c in low for c in _INCLUDE_CUES) and not exclude
+    if exclude == include:
+        return rule
+    swap = {}
+    for inc, exc in _INCLUSION_PAIRS.items():
+        swap[inc if exclude else exc] = exc if exclude else inc
+    found = [f for f in _facts(rule["when"]) if f in swap]
+    if len(set(found)) != 1:
+        return rule
+
+    def walk(c):
+        if "all" in c or "any" in c:
+            k = "all" if "all" in c else "any"
+            return {k: [walk(x) for x in c[k]]}
+        if "not" in c:
+            return {"not": walk(c["not"])}
+        return dict(c, fact=swap.get(c["fact"], c["fact"]))
+    log.info("inclusion repair: %s -> %s", found[0], swap[found[0]])
+    return dict(rule, when=walk(rule["when"]))
+
+
+def _facts(c: dict) -> list[str]:
+    if "all" in c or "any" in c:
+        return [f for x in c.get("all", c.get("any")) for f in _facts(x)]
+    if "not" in c:
+        return _facts(c["not"])
+    return [c["fact"]]
+
+
 def canonical_key(rule: dict) -> str:
     body = dict(rule, when=_canon_cond(rule["when"]))
     return json.dumps(body, sort_keys=True, ensure_ascii=False)
@@ -161,14 +251,24 @@ def _extract_json(text: str) -> Any:
 # ---------------------------------------------------------------------------
 class RuleCompiler:
     def __init__(self, api_key: str | None = None, models: list[str] | None = None):
-        self.api_key = api_key or os.getenv("OPENROUTER_API_KEY", "")
-        self.models = models or [m.strip() for m in os.getenv("NW_MODELS", DEFAULT_MODELS).split(",") if m.strip()]
+        # each provider may have several comma-separated keys (separate quotas)
+        self.keys: dict[str, list[str]] = {
+            name: [k.strip() for k in os.getenv(env, "").split(",") if k.strip()]
+            for name, (_, env) in PROVIDERS.items()}
+        if api_key is not None:
+            self.keys["openrouter"] = [api_key] if api_key else []
+        self.api_key = any(self.keys.values())  # truthy when any provider is configured
+        explicit = models or [m.strip() for m in os.getenv("NW_MODELS", "").split(",") if m.strip()]
+        self.models = explicit or []
+        self._auto_models = not explicit
+        self._models_ready = bool(explicit)
         self.fallback_models = [m.strip() for m in os.getenv("NW_FALLBACK_MODELS", DEFAULT_FALLBACK).split(",") if m.strip()]
         self._system = system_prompt()
         self.stats = {"compiled": 0, "cache_hits": 0, "consensus": 0, "no_consensus": 0,
                       "fallback_used": 0, "failed": 0, "llm_errors": 0}
         self._cache: dict[str, dict] = {}
-        self._inflight: dict[str, asyncio.Task] = {}
+        self._inflight: dict[str, asyncio.Future] = {}
+        self._cool_until: dict[str, float] = {}
         self._client: httpx.AsyncClient | None = None
         self._gate = asyncio.Semaphore(int(os.getenv("NW_LLM_CONCURRENCY", "24")))
         self._load_cache()
@@ -209,36 +309,90 @@ class RuleCompiler:
             )
         return self._client
 
-    async def _ask(self, model: str, text: str) -> dict:
+    async def _resolve_models(self) -> None:
+        """Choose the ensemble from the keys present (once, lazily)."""
+        if self._models_ready:
+            return
+        chosen: list[str] = []
+        if self.keys["openrouter"]:
+            try:
+                r = await self._http().get("https://openrouter.ai/api/v1/credits",
+                                           headers={"Authorization": f"Bearer {self.keys['openrouter'][0]}"})
+                d = r.json()["data"]
+                if float(d["total_credits"]) - float(d["total_usage"]) > 0.5:
+                    chosen += CANDIDATES["openrouter"]
+                else:
+                    log.warning("OpenRouter account has no credit: paid models disabled")
+            except Exception:  # noqa: BLE001
+                log.exception("could not read OpenRouter credit; trying its models anyway")
+                chosen += CANDIDATES["openrouter"]
+        for prov in ("gemini", "groq", "cerebras"):
+            for spec in CANDIDATES[prov]:
+                _, model_id, _ = split_model(spec)
+                for i in range(len(self.keys[prov])):  # same model on every key = more quota
+                    chosen.append(f"{prov}@{i}:{model_id}" if i else spec)
+        self.models = chosen
+        self.fallback_models = [m for m in self.fallback_models
+                                if len(self.keys[split_model(m)[0]]) > split_model(m)[2] and m not in self.models]
+        self._models_ready = True
+        log.info("rule-compiler ensemble: %s (fallback %s)", self.models, self.fallback_models)
+
+    # -- one model call ---------------------------------------------------
+    def _payload(self, provider: str, model_id: str, user: str, max_tokens: int) -> dict[str, Any]:
         payload: dict[str, Any] = {
-            "model": model,
+            "model": model_id,
             "temperature": 0,
-            "max_tokens": 2000,
+            "max_tokens": max_tokens,
             "messages": [
                 {"role": "system", "content": (
                     [{"type": "text", "text": self._system, "cache_control": {"type": "ephemeral"}}]
-                    if model.startswith("anthropic/") else self._system)},
-                {"role": "user", "content": user_prompt(text)},
+                    if provider == "openrouter" and model_id.startswith("anthropic/") else self._system)},
+                {"role": "user", "content": user},
             ],
             "response_format": {"type": "json_object"},
         }
-        if model.startswith(("openai/gpt-5", "google/gemini")):
+        if provider == "openrouter" and model_id.startswith(("openai/gpt-5", "google/gemini")):
             payload["reasoning"] = {"effort": "low"}
+        elif provider in ("groq", "cerebras") and "gpt-oss" in model_id:
+            payload["reasoning_effort"] = "low"
+        elif provider == "groq" and model_id.startswith("qwen/"):
+            payload["reasoning_effort"] = "none"
+        elif provider == "gemini":
+            payload["reasoning_effort"] = "low"
+        return payload
+
+    def _cooldown_from(self, model: str, resp: httpx.Response) -> None:
+        """Remember when a rate-limited model may be used again."""
+        wait = 10.0
+        for h in ("retry-after", "x-ratelimit-reset-tokens", "x-ratelimit-reset-requests"):
+            v = resp.headers.get(h)
+            if v:
+                wait = _parse_duration(v) or wait
+                break
+        self._cool_until[model] = time.monotonic() + min(wait, 90.0)
+
+    async def _ask(self, model: str, user: str, max_tokens: int = 2000) -> Any:
+        provider, model_id, key_idx = split_model(model)
+        url, _ = PROVIDERS[provider]
+        keys = self.keys.get(provider) or []
+        key = keys[key_idx] if key_idx < len(keys) else ""
+        if not key:
+            raise CompileError(f"no API key for provider {provider}")
         t0 = time.perf_counter()
         async with self._gate:  # smooth bursts of concurrent nights (provider rate limits)
-            r = await self._http().post(
-                OPENROUTER_URL, json=payload,
-                headers={"Authorization": f"Bearer {self.api_key}", "X-Title": "night-watch"},
-            )
+            r = await self._http().post(url, json=self._payload(provider, model_id, user, max_tokens),
+                                        headers={"Authorization": f"Bearer {key}", "X-Title": "night-watch"})
+        if r.status_code == 429:
+            self._cooldown_from(model, r)
         r.raise_for_status()
-        data = r.json()
-        content = data["choices"][0]["message"].get("content") or ""
-        rule = clean_rule(_extract_json(content))
-        log.info("model %s compiled in %.2fs", model, time.perf_counter() - t0)
-        return rule
+        content = r.json()["choices"][0]["message"].get("content") or ""
+        out = _extract_json(content)
+        log.info("model %s answered in %.2fs", model, time.perf_counter() - t0)
+        return out
 
-    async def _ask_retry(self, model: str, text: str, until: float) -> dict:
-        """One model, retried on transient/format errors while time remains."""
+    async def _ask_retry(self, model: str, user: str, parse, until: float, max_tokens: int = 2000) -> Any:
+        """One model; retried on transient/format errors while time remains.
+        A rate limit is not retried here: the router moves on to another model."""
         loop = asyncio.get_running_loop()
         last: Exception | None = None
         for attempt in range(3):
@@ -246,111 +400,239 @@ class RuleCompiler:
             if remaining < 1.0:
                 break
             try:
-                return await asyncio.wait_for(self._ask(model, text), timeout=remaining)
+                return parse(await asyncio.wait_for(self._ask(model, user, max_tokens), timeout=remaining))
             except httpx.HTTPStatusError as e:
                 last = e
                 self.stats["llm_errors"] += 1
                 code, body = e.response.status_code, e.response.text[:300]
                 log.warning("model %s HTTP %s: %s", model, code, body)
-                transient = code == 429 or code >= 500 or (code == 402 and "in-flight" in body)
+                if code == 429:
+                    break
+                transient = code >= 500 or (code == 402 and "in-flight" in body)
                 if not transient:
-                    break  # e.g. bad request / no credits for this model: try other models
+                    break
                 await asyncio.sleep(min(2.0, 0.6 * (attempt + 1)))
                 continue
-            except (CompileError, ValueError, KeyError, httpx.HTTPError, asyncio.TimeoutError) as e:
+            except (CompileError, ValueError, KeyError, TypeError, httpx.HTTPError, asyncio.TimeoutError) as e:
                 last = e
                 self.stats["llm_errors"] += 1
                 log.warning("model %s failed: %r", model, e)
             await asyncio.sleep(0.2 * (attempt + 1))
         raise CompileError(f"{model}: {last!r}")
 
-    async def _consensus(self, text: str) -> dict:
-        if not self.api_key:
-            raise CompileError("no OPENROUTER_API_KEY configured")
+    # -- strategies --------------------------------------------------------
+    @property
+    def strategy(self) -> str:
+        forced = os.getenv("NW_STRATEGY")
+        if forced in ("consensus", "route"):
+            return forced
+        # vote whenever there are at least 3 independent slots (paid models or extra keys)
+        return "consensus" if len(self.models) >= 3 and (
+            any(split_model(m)[0] == "openrouter" for m in self.models[:3])
+            or sum(1 for m in self.models if split_model(m)[1] == split_model(self.models[0])[1]) >= 3
+        ) else "route"
+
+    def _ranked_available(self) -> list[str]:
+        now = time.monotonic()
+        ranked = self.models + [m for m in self.fallback_models if m not in self.models]
+        ready = [m for m in ranked if self._cool_until.get(m, 0) <= now]
+        cooling = sorted((m for m in ranked if m not in ready), key=lambda m: self._cool_until.get(m, 0))
+        return ready + cooling
+
+    async def _route(self, user: str, parse, max_tokens: int) -> Any:
+        """Free-tier mode: best model that is not rate-limited; on a rate limit
+        move to the next one; if all are cooling, wait for the first to recover."""
+        loop = asyncio.get_running_loop()
+        until = loop.time() + HARD_DEADLINE_S
+        errors: list[str] = []
+        for _round in range(2):
+            for m in self._ranked_available():
+                wait = self._cool_until.get(m, 0) - time.monotonic()
+                if wait > 0:
+                    if loop.time() + wait > until - 2:
+                        continue
+                    await asyncio.sleep(wait)
+                try:
+                    return await self._ask_retry(m, user, parse, until, max_tokens)
+                except CompileError as e:
+                    errors.append(str(e)[:200])
+                if loop.time() > until - 1:
+                    break
+        raise CompileError("all models failed: " + "; ".join(errors))
+
+    def _voters(self) -> list[str]:
+        """Up to 3 slots to vote: paid ensemble when available, otherwise the best
+        free model on different keys (its sampling noise is outvoted)."""
+        if any(split_model(m)[0] == "openrouter" for m in self.models[:3]):
+            return self.models[:3]
+        return self._ranked_available()[:3]
+
+    async def _consensus(self, user: str, parse, merge, max_tokens: int) -> Any:
+        """Ask several slots in parallel; finish early when two agree completely,
+        otherwise merge (majority per rule) whatever arrived by the soft deadline."""
         loop = asyncio.get_running_loop()
         start = loop.time()
-        hard_until = start + HARD_DEADLINE_S
-        soft_until = start + SOFT_DEADLINE_S
-        tasks = {asyncio.create_task(self._ask_retry(m, text, hard_until)): rank
-                 for rank, m in enumerate(self.models)}
-        votes: dict[str, list[tuple[int, dict]]] = {}
-        errors: list[str] = []
-
-        def best_so_far() -> dict:
-            return min((min(v, key=lambda x: x[0]) for v in votes.values()), key=lambda x: x[0])[1]
-
+        hard_until, soft_until = start + HARD_DEADLINE_S, start + SOFT_DEADLINE_S
+        voters = self._voters()
+        tasks = {asyncio.create_task(self._ask_retry(m, user, parse, hard_until, max_tokens)): rank
+                 for rank, m in enumerate(voters)}
+        results: list[tuple[int, Any]] = []
         try:
             pending = set(tasks)
             while pending:
-                timeout = None
-                if votes:  # have an answer: don't wait for agreement past the soft deadline
-                    timeout = max(0.0, soft_until - loop.time())
+                timeout = max(0.0, soft_until - loop.time()) if results else None
                 done, pending = await asyncio.wait(pending, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
                 if not done:
-                    log.warning("consensus soft deadline hit; using best available answer")
-                    return best_so_far()
+                    break
                 for t in done:
-                    rank = tasks[t]
                     try:
-                        rule = t.result()
-                    except Exception as e:  # noqa: BLE001 - one model failing is expected
-                        errors.append(str(e)[:300])
-                        continue
-                    key = canonical_key(rule)
-                    votes.setdefault(key, []).append((rank, rule))
-                    if len(votes[key]) >= 2 or len(self.models) == 1:
-                        self.stats["consensus"] += 1
-                        return min(votes[key], key=lambda x: x[0])[1]
+                        results.append((tasks[t], t.result()))
+                    except Exception:  # noqa: BLE001
+                        pass
+                if not results:
+                    continue
+                merged, unanimous = merge(results, len(voters))
+                if unanimous:
+                    self.stats["consensus"] += 1
+                    return merged
         finally:
             for t in tasks:
                 if not t.done():
                     t.cancel()
-        if votes:
+        if results:
             self.stats["no_consensus"] += 1
-            log.warning("no consensus for rule (%d distinct answers)", len(votes))
-            return best_so_far()
-        # Every primary model failed: walk the fallback chain one by one.
-        for m in self.fallback_models:
-            try:
-                rule = await self._ask_retry(m, text, loop.time() + 15)
-                self.stats["fallback_used"] += 1
-                return rule
-            except CompileError as e:
-                errors.append(str(e)[:300])
-        raise CompileError("all models failed: " + "; ".join(errors))
+            return merge(results, len(voters))[0]
+        self.stats["fallback_used"] += 1
+        return await self._route(user, parse, max_tokens)
+
+    async def _solve(self, user: str, parse, vote_key, max_tokens: int = 2000) -> Any:
+        if not self.api_key:
+            raise CompileError("no LLM API key configured")
+        await self._resolve_models()
+        if not self.models and not self.fallback_models:
+            raise CompileError("no usable LLM model")
+        if self.strategy == "consensus":
+            return await self._consensus(user, parse, vote_key, max_tokens)
+        return await self._route(user, parse, max_tokens)
+
+    @staticmethod
+    def merge_single(results: list[tuple[int, dict]], n: int) -> tuple[dict, bool]:
+        """Majority over canonical forms; ties go to the better-ranked slot.
+        'Settled' once a majority of the voters agree."""
+        if not results:
+            return None, False
+        groups: dict[str, list[tuple[int, dict]]] = {}
+        for rank, rule in results:
+            groups.setdefault(canonical_key(rule), []).append((rank, rule))
+        best = max(groups.values(), key=lambda g: (len(g), -min(r for r, _ in g)))
+        settled = len(best) >= max(2, n // 2 + 1) or (n == 1 and len(best) == 1)
+        return min(best, key=lambda x: x[0])[1], settled
+
+    @staticmethod
+    def merge_batch(results: list[tuple[int, dict]], n: int) -> tuple[dict, bool]:
+        ids = {rid for _, res in results for rid in res}
+        out, settled = {}, True
+        for rid in ids:
+            votes = [(rank, res[rid]) for rank, res in results if rid in res]
+            out[rid], ok = RuleCompiler.merge_single(votes, n)
+            settled = settled and ok
+        return out, settled and bool(out)
+
+    # -- public API ----------------------------------------------------------
+    def _remember(self, text: str, rule: dict) -> dict:
+        rule = repair_inclusion(rule, text)
+        self._cache[self.text_key(text)] = rule
+        self.stats["compiled"] += 1
+        unknown = unknown_facts(rule["when"])
+        if unknown:
+            log.info("rule reads facts outside the keyword table (treated as missing): %s", unknown)
+        return rule
 
     async def compile_text(self, text: str) -> dict:
         key = self.text_key(text)
         if key in self._cache:
             self.stats["cache_hits"] += 1
             return self._cache[key]
-        task = self._inflight.get(key)
-        owner = task is None
-        if owner:
-            task = asyncio.create_task(self._consensus(text))
-            self._inflight[key] = task
-            task.add_done_callback(lambda _t, k=key: self._inflight.pop(k, None))
+        fut = self._inflight.get(key)
+        if fut is not None:
+            try:
+                return await asyncio.shield(fut)
+            except Exception:  # noqa: BLE001 - a peer's batch failed: compile it ourselves
+                if key in self._cache:
+                    return self._cache[key]
+                fut = self._inflight.get(key)
+                if fut is not None and not fut.done():
+                    return await asyncio.shield(fut)
+        task = asyncio.ensure_future(self._solve(user_prompt(text), clean_rule, self.merge_single))
+        self._inflight[key] = task
         try:
             rule = await asyncio.shield(task)
         except Exception:
-            if owner:
-                self.stats["failed"] += 1
+            self.stats["failed"] += 1
             raise
-        if owner:  # count/persist each distinct rule text once
-            self.stats["compiled"] += 1
-            self._cache[key] = rule
-            self._save_cache()
-        unknown = unknown_facts(rule["when"])
-        if unknown:
-            log.info("rule reads facts outside the keyword table (treated as missing): %s", unknown)
+        finally:
+            self._inflight.pop(key, None)
+        rule = self._remember(text, rule)
+        self._save_cache()
         return rule
+
+    async def _compile_batch(self, texts: dict[str, str]) -> dict[str, dict]:
+        """All uncached rules of a ruleset in ONE call (one system prompt per
+        ruleset instead of per rule).  Returns the rules that came back valid."""
+        def parse(obj: Any) -> dict[str, dict]:
+            # accept {"R-1": rule}, {"rules": {...}}, {"rules": [{"id":..., ...}]}, [{"id":...}]
+            if isinstance(obj, dict) and len(obj) == 1 and isinstance(next(iter(obj.values())), (dict, list)) \
+                    and next(iter(obj)) not in texts:
+                obj = next(iter(obj.values()))
+            if isinstance(obj, list):
+                ids = list(texts)
+                obj = {str(x.get("id", ids[i] if i < len(ids) else i)): x
+                       for i, x in enumerate(obj) if isinstance(x, dict)}
+            if not isinstance(obj, dict):
+                raise CompileError("batch answer is not an object")
+            out = {}
+            for rid in texts:
+                item = obj.get(rid)
+                if isinstance(item, dict) and "rule" in item and isinstance(item["rule"], dict):
+                    item = item["rule"]
+                try:
+                    out[rid] = clean_rule(item)
+                except CompileError:
+                    pass
+            if not out:
+                raise CompileError("no valid rule in batch answer")
+            return out
+
+        return await self._solve(batch_prompt(texts), parse, self.merge_batch,
+                                 max_tokens=min(8000, 700 * len(texts) + 600))
 
     async def compile_ruleset(self, raw: dict) -> Ruleset:
         base = Ruleset.default_only(raw)
         raw_rules = [r for r in (raw.get("rules") or []) if isinstance(r, dict)]
         enabled = [r for r in raw_rules if r.get("enabled") is True]
-        results = await asyncio.gather(*(self.compile_text(str(r.get("text", ""))) for r in enabled),
-                                       return_exceptions=True)
+        texts = {str(r.get("id")): str(r.get("text", "")) for r in enabled}
+
+        # 1) one batched call for the texts nobody has compiled or is compiling
+        todo = {rid: t for rid, t in texts.items()
+                if self.text_key(t) not in self._cache and self.text_key(t) not in self._inflight}
+        if len(todo) >= 2 and self.api_key:
+            keys = {rid: self.text_key(t) for rid, t in todo.items()}
+            batch = asyncio.ensure_future(self._compile_batch(todo))
+            for rid, k in keys.items():  # concurrent nights wait on the batch, not a new call
+                self._inflight[k] = asyncio.ensure_future(_pick(batch, rid))
+            try:
+                got = await asyncio.shield(batch)
+                for rid, rule in got.items():
+                    self._remember(todo[rid], rule)
+                self._save_cache()
+            except Exception as e:  # noqa: BLE001 - fall back to per-rule compilation
+                log.warning("batch compile failed (%s); compiling rules one by one", e)
+            finally:
+                for k in keys.values():
+                    self._inflight.pop(k, None)
+
+        # 2) anything still missing (or a single rule) is compiled individually
+        results = await asyncio.gather(*(self.compile_text(t) for t in texts.values()), return_exceptions=True)
         compiled: list[CompiledRule] = []
         failures = []
         for r, res in zip(enabled, results):

@@ -10,7 +10,9 @@ services:
     healthCheckPath: /health
     autoDeploy: false        # the deployment must stay unchanged after the deadline
     envVars:
+      - key: GROQ_API_KEY
+        sync: false          # comma-separated keys, entered in the dashboard, never committed
       - key: OPENROUTER_API_KEY
-        sync: false          # entered in the dashboard, never committed
+        sync: false          # optional
       - key: LOG_LEVEL
         value: INFO
