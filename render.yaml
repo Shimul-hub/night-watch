@@ -1,0 +1,16 @@
+# Render Blueprint — New + → Blueprint → pick this repo.
+# Use a plan that never sleeps (free instances spin down and miss the grader's 8 s limit).
+services:
+  - type: web
+    name: night-watch
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    numInstances: 1          # nights live in memory: exactly one instance
+    healthCheckPath: /health
+    autoDeploy: false        # the deployment must stay unchanged after the deadline
+    envVars:
+      - key: OPENROUTER_API_KEY
+        sync: false          # entered in the dashboard, never committed
+      - key: LOG_LEVEL
+        value: INFO

@@ -33,7 +33,10 @@ log = logging.getLogger("nightwatch.compiler")
 
 OPENROUTER_URL = os.getenv("OPENROUTER_URL", "https://openrouter.ai/api/v1/chat/completions")
 DEFAULT_MODELS = "anthropic/claude-sonnet-5.5,openai/gpt-5.2,google/gemini-3.8-flash"
+DEFAULT_FALLBACK = "anthropic/claude-haiku-5.5,deepseek/deepseek-v4-pro"
 CALL_TIMEOUT_S = float(os.getenv("NW_LLM_TIMEOUT_S", "20"))
+SOFT_DEADLINE_S = float(os.getenv("NW_SOFT_DEADLINE_S", "4.5"))   # stop waiting for agreement
+HARD_DEADLINE_S = float(os.getenv("NW_HARD_DEADLINE_S", "25"))    # give up on primaries
 CACHE_PATH = Path(os.getenv("NW_CACHE_PATH", "data/compile_cache.json"))
 
 
@@ -160,6 +163,7 @@ class RuleCompiler:
     def __init__(self, api_key: str | None = None, models: list[str] | None = None):
         self.api_key = api_key or os.getenv("OPENROUTER_API_KEY", "")
         self.models = models or [m.strip() for m in os.getenv("NW_MODELS", DEFAULT_MODELS).split(",") if m.strip()]
+        self.fallback_models = [m.strip() for m in os.getenv("NW_FALLBACK_MODELS", DEFAULT_FALLBACK).split(",") if m.strip()]
         self._system = system_prompt()
         self._cache: dict[str, dict] = {}
         self._inflight: dict[str, asyncio.Task] = {}
@@ -206,7 +210,7 @@ class RuleCompiler:
         payload: dict[str, Any] = {
             "model": model,
             "temperature": 0,
-            "max_tokens": 4000,
+            "max_tokens": 2000,
             "messages": [
                 {"role": "system", "content": self._system},
                 {"role": "user", "content": user_prompt(text)},
@@ -227,22 +231,56 @@ class RuleCompiler:
         log.info("model %s compiled in %.2fs", model, time.perf_counter() - t0)
         return rule
 
+    async def _ask_retry(self, model: str, text: str, until: float) -> dict:
+        """One model, retried on transient/format errors while time remains."""
+        loop = asyncio.get_running_loop()
+        last: Exception | None = None
+        for attempt in range(3):
+            remaining = until - loop.time()
+            if remaining < 1.0:
+                break
+            try:
+                return await asyncio.wait_for(self._ask(model, text), timeout=remaining)
+            except httpx.HTTPStatusError as e:
+                last = e
+                if e.response.status_code in (400, 401, 402, 403, 404):
+                    break  # not transient for this model
+            except (CompileError, ValueError, KeyError, httpx.HTTPError, asyncio.TimeoutError) as e:
+                last = e
+            await asyncio.sleep(0.2 * (attempt + 1))
+        raise CompileError(f"{model}: {last!r}")
+
     async def _consensus(self, text: str) -> dict:
         if not self.api_key:
             raise CompileError("no OPENROUTER_API_KEY configured")
-        tasks = {asyncio.create_task(self._ask(m, text)): rank for rank, m in enumerate(self.models)}
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        hard_until = start + HARD_DEADLINE_S
+        soft_until = start + SOFT_DEADLINE_S
+        tasks = {asyncio.create_task(self._ask_retry(m, text, hard_until)): rank
+                 for rank, m in enumerate(self.models)}
         votes: dict[str, list[tuple[int, dict]]] = {}
         errors: list[str] = []
+
+        def best_so_far() -> dict:
+            return min((min(v, key=lambda x: x[0]) for v in votes.values()), key=lambda x: x[0])[1]
+
         try:
             pending = set(tasks)
             while pending:
-                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                timeout = None
+                if votes:  # have an answer: don't wait for agreement past the soft deadline
+                    timeout = max(0.0, soft_until - loop.time())
+                done, pending = await asyncio.wait(pending, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+                if not done:
+                    log.warning("consensus soft deadline hit; using best available answer")
+                    return best_so_far()
                 for t in done:
                     rank = tasks[t]
                     try:
                         rule = t.result()
                     except Exception as e:  # noqa: BLE001 - one model failing is expected
-                        errors.append(f"{self.models[rank]}: {e!r}"[:300])
+                        errors.append(str(e)[:300])
                         continue
                     key = canonical_key(rule)
                     votes.setdefault(key, []).append((rank, rule))
@@ -252,12 +290,16 @@ class RuleCompiler:
             for t in tasks:
                 if not t.done():
                     t.cancel()
-        if not votes:
-            raise CompileError("all models failed: " + "; ".join(errors))
-        # No agreement: prefer the answer of the highest-ranked model.
-        best = min((min(v, key=lambda x: x[0]) for v in votes.values()), key=lambda x: x[0])
-        log.warning("no consensus for rule (%d distinct answers); using %s", len(votes), self.models[best[0]])
-        return best[1]
+        if votes:
+            log.warning("no consensus for rule (%d distinct answers)", len(votes))
+            return best_so_far()
+        # Every primary model failed: walk the fallback chain one by one.
+        for m in self.fallback_models:
+            try:
+                return await self._ask_retry(m, text, loop.time() + 15)
+            except CompileError as e:
+                errors.append(str(e)[:300])
+        raise CompileError("all models failed: " + "; ".join(errors))
 
     async def compile_text(self, text: str) -> dict:
         key = self.text_key(text)
