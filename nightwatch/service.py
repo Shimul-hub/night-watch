@@ -19,6 +19,10 @@ from .validation import ApiError, validate_event
 
 log = logging.getLogger("nightwatch.service")
 
+def _reject_constant(name: str) -> None:
+    raise ValueError(f"{name} is not valid JSON")
+
+
 ACK: dict = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
 REQUEST_BUDGET_S = 7.0      # grader timeout is 8 s; keep a safety margin
 SESSION_TTL_S = 6 * 3600    # forget nights idle for this long (memory hygiene)
@@ -87,8 +91,8 @@ class NightWatch:
         self.stats["requests"] += 1
         deadline = asyncio.get_running_loop().time() + REQUEST_BUDGET_S
         try:
-            event = json.loads(raw)
-        except (ValueError, UnicodeDecodeError):
+            event = json.loads(raw, parse_constant=_reject_constant)  # NaN/Infinity are not JSON
+        except (ValueError, UnicodeDecodeError, RecursionError):
             return self._err(ApiError(400, "MALFORMED_JSON"))
         if not isinstance(event, dict):
             return self._err(ApiError(400, "MALFORMED_JSON"))

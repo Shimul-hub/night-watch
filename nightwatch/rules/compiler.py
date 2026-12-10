@@ -170,9 +170,18 @@ def _canon_cond(c: dict) -> Any:
     v = c["value"]
     if isinstance(v, float) and v.is_integer():
         v = int(v)
-    if c["op"] in ("in", "not_in", "contains_any") and isinstance(v, list):
+    op = c["op"]
+    if op in ("in", "not_in", "contains_any") and isinstance(v, list):
         v = sorted(v, key=lambda z: json.dumps(z, ensure_ascii=False))
-    return {"fact": c["fact"], "op": c["op"], "value": v}
+    # exact equivalences (every numeric fact is an integer; eq and in share one equality)
+    if op == "in" and isinstance(v, list) and len(v) == 1:
+        op, v = "eq", v[0]
+    if isinstance(v, int) and not isinstance(v, bool):
+        if op == "lt":
+            op, v = "lte", v - 1
+        elif op == "gt":
+            op, v = "gte", v + 1
+    return {"fact": c["fact"], "op": op, "value": v}
 
 
 # Same-window feature pairs that differ only in whether the current event counts.
@@ -621,7 +630,8 @@ class RuleCompiler:
 
     async def compile_ruleset(self, raw: dict) -> Ruleset:
         base = Ruleset.default_only(raw)
-        raw_rules = [r for r in (raw.get("rules") or []) if isinstance(r, dict)]
+        rules_in = raw.get("rules")
+        raw_rules = [r for r in (rules_in if isinstance(rules_in, list) else []) if isinstance(r, dict)]
         enabled = [r for r in raw_rules if r.get("enabled") is True]
         texts = {str(r.get("id")): str(r.get("text", "")) for r in enabled}
 

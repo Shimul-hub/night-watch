@@ -79,6 +79,7 @@ uvicorn nightwatch.app:app --port 8000 --workers 1
 | `NW_MODELS` | *(auto)* | Override the model ranking, e.g. `groq:openai/gpt-oss-120b,openrouter:anthropic/claude-sonnet-5.5` |
 | `NW_FALLBACK_MODELS` | `anthropic/claude-haiku-5.5,groq:openai/gpt-oss-20b` | Used when every primary slot is cooling down |
 | `NW_STRATEGY` | *(auto)* | `consensus` (vote) or `route` (single fastest free slot) |
+| `NW_KEEPALIVE_S` | `240` | Self-ping interval of the public `/health` (uses `RENDER_EXTERNAL_URL` or `NW_KEEPALIVE_URL`) so a free instance never sleeps; `0` disables |
 | `NW_SOFT_DEADLINE_S` / `NW_HARD_DEADLINE_S` | `4.5` / `25` | Stop waiting for agreement / give up on primaries |
 | `NW_DECISION_POLICY` | `severity` | `severity` or `first` |
 | `NW_CACHE_PATH` | `data/compile_cache.json` | Persistent compile cache |
@@ -110,6 +111,8 @@ python tools/bench_models.py tests/golden_rules.json <model,model,...>     # per
 | `test_chaos.py` | Random nights replayed with shuffled waves and duplicates (also 12 nights at once on one engine) must equal in-order runs. An independent ledger oracle re-derives every `balance_after`, and a ddmin minimizer shrinks any failure to a minimal repro |
 | `test_rules_lifecycle.py` | Compile failure on start or update, slow compiles, partial rulesets, disabled rules |
 | `test_recovery.py` | Crash mid-night → journal replay → identical answers, given-up seqs survive, torn records are skipped |
+
+`tools/fuzz.py` sends 6000 mutated and malformed events (wrong types, nulls, missing fields, NaN, deep nesting, broken rulesets): every one must get a proper 4xx/2xx answer, never a 500 or an exception.
 
 `tools/paraphrase_check.py` checks that every wording in `tests/paraphrases.json` compiles to the same (expected) rule.
 

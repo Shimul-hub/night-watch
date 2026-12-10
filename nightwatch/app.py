@@ -4,11 +4,13 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 from contextlib import asynccontextmanager
 
+import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
@@ -26,14 +28,33 @@ logging.basicConfig(
 engine: NightWatch | None = None
 
 
+async def _keep_awake(url: str, every_s: float) -> None:
+    """Free hosting plans put an idle service to sleep (losing in-memory nights and
+    adding a cold start).  Ping our own public /health through the load balancer."""
+    log = logging.getLogger("nightwatch.keepalive")
+    async with httpx.AsyncClient(timeout=20) as http:
+        while True:
+            await asyncio.sleep(every_s)
+            try:
+                await http.get(url.rstrip("/") + "/health")
+            except Exception as e:  # noqa: BLE001 - best effort only
+                log.warning("keep-alive ping failed: %s", e)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     global engine
     engine = NightWatch()
     await engine.recover()  # no-op unless NW_JOURNAL_PATH is set
+    # Render sets RENDER_EXTERNAL_URL; NW_KEEPALIVE_URL overrides; NW_KEEPALIVE_S=0 disables
+    url = os.getenv("NW_KEEPALIVE_URL") or os.getenv("RENDER_EXTERNAL_URL")
+    every = float(os.getenv("NW_KEEPALIVE_S", "240"))
+    pinger = asyncio.create_task(_keep_awake(url, every)) if url and every > 0 else None
     try:
         yield
     finally:
+        if pinger:
+            pinger.cancel()
         engine.journal.close()
         await engine.compiler.aclose()
 

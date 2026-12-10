@@ -59,7 +59,9 @@ class Ruleset:
 
     @staticmethod
     def default_only(raw: dict) -> "Ruleset":
-        d = raw.get("default") or {}
+        raw = raw if isinstance(raw, dict) else {}
+        d = raw.get("default")
+        d = d if isinstance(d, dict) else {}
         return Ruleset(str(raw.get("version", "")), _dec(d.get("decision")), _rsn(d.get("reason")), [])
 
 
