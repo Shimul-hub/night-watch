@@ -1,14 +1,14 @@
 # Render Blueprint — New + → Blueprint → pick this repo.
-# Use a plan that never sleeps (free instances spin down and miss the grader's 8 s limit).
+# Free plan: the instance sleeps after ~15 idle minutes; the first request after that is slow.
 services:
   - type: web
     name: night-watch
     runtime: docker
     dockerfilePath: ./Dockerfile
-    plan: starter
+    plan: free
     numInstances: 1          # nights live in memory: exactly one instance
     healthCheckPath: /health
-    autoDeploy: false        # the deployment must stay unchanged after the deadline
+    autoDeploy: true         # every push to main redeploys (pause it after the deadline: changes then score zero)
     envVars:
       - key: GROQ_API_KEY
         sync: false          # comma-separated keys, entered in the dashboard, never committed

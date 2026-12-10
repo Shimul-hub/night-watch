@@ -123,7 +123,7 @@ python tools/bench_models.py tests/golden_rules.json <model,model,...>     # per
 
 * **Python 3.12**, **FastAPI** + **Uvicorn** (one asyncio process), **httpx** (async LLM client)
 * **Groq** (OpenAI gpt-oss-120b, with qwen and gpt-oss-20b as fallbacks) for LLM access; OpenRouter (Anthropic Claude, OpenAI GPT, Google Gemini), Gemini and Cerebras also supported.
-* **Docker** image, deployed on **Render** (single instance, `/health` health check, auto-deploy off)
+* **Docker** image, deployed on **Render** (single instance, `/health` health check, auto-deploy from `main`). Interactive API docs with ready examples at `/docs`
 * **pytest** for tests
 
 ## AI tools used
