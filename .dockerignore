@@ -1,0 +1,8 @@
+.env
+.git
+data
+tests
+tools
+*.pdf
+*.json.bak
+__pycache__
