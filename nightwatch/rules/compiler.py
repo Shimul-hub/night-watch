@@ -187,7 +187,8 @@ def _canon_cond(c: dict) -> Any:
 # Same-window feature pairs that differ only in whether the current event counts.
 _INCLUSION_PAIRS = {"f.senders_to_cp_60m": "f.payers_60m", "f.out_sum_30m_inc": "f.out_sum_30m"}
 _EXCLUDE_CUES = ("not counting this", "not count this", "this one not counted", "this transfer not counted",
-                 "excluding this", "not including this", "without counting this", "this one is not counted")
+                 "excluding this", "not including this", "without counting this", "this one is not counted",
+                 "among earlier transfers", "earlier transfers to", "previous transfers to", "prior transfers to")
 _INCLUDE_CUES = ("counting this", "including this", "this one included", "this transfer included",
                  "this one counted", "this transfer too", "this one too", "this payment too", "this one also counts")
 

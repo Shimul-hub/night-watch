@@ -7,7 +7,7 @@ import json
 
 from ..keywords import EVENT_FIELDS
 
-PROMPT_VERSION = "v7"
+PROMPT_VERSION = "v8"
 
 _FEATURES = """FEATURES (tonight's history; "earlier" = before this event; window W = events in the W minutes before this event, both ends included; "same X" = shares X with this event). Count = how many; distinct = number of different values; sum/max over amount.
 OUT4 = transfers, MFS cash-outs, card payments, bill payments ("outgoing payments", always said with these four kinds).

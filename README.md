@@ -26,7 +26,7 @@ Every number below was measured against the **live deployment** unless marked *l
 | Differential test: 36 hard rule wordings in random nights vs. a reference engine | **8808 / 8808** checks, 36 / 36 wordings |
 | Fuzzing: 6000 malformed or mutated events *local* | **0** crashes, **0** HTTP 500s |
 | Latency, normal load | p50 **79 ms**, p95 **135 ms** |
-| Offline test suite (`pytest`) | **26 / 26** pass |
+| Offline test suite (`pytest`) | **27 / 27** pass |
 
 ---
 

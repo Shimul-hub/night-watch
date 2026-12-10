@@ -109,3 +109,11 @@ def test_inclusion_repair_only_on_clear_cue():
     assert repair_inclusion(r, "no cue at all")["when"]["fact"] == "f.senders_to_cp_60m"
     back = dict(r, when={"not": {"fact": "f.payers_60m", "op": "gte", "value": 4}})
     assert repair_inclusion(back, "counting this one too")["when"]["not"]["fact"] == "f.senders_to_cp_60m"
+
+
+def test_inclusion_repair_earlier_transfers_cue():
+    from nightwatch.rules.compiler import repair_inclusion
+    r = {"when": {"fact": "f.senders_to_cp_60m", "op": "gte", "value": 1}, "decision": "DECLINE",
+         "reason": "MULE_ACTIVITY", "freeze": False, "stop": False}
+    text = "If the number of different source accounts among earlier transfers to this same payee in the 60 minutes before this event is 1 or more, decline it"
+    assert repair_inclusion(r, text)["when"]["fact"] == "f.payers_60m"
