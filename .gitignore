@@ -6,3 +6,4 @@ __pycache__/
 data/
 *.log
 tests/.cache_test.json
+*.pdf
